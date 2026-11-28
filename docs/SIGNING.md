@@ -52,9 +52,12 @@ The build workflow signs automatically when two repository secrets exist
 `tools/build_windows.py` then runs `signtool sign /fd SHA256 /tr http://timestamp.digicert.com
 /td SHA256` on `DriverInstaller.exe` right after PyInstaller, before `BUILD-INFO.txt` and
 `DriverInstaller-Windows-Portable.zip` are made. Inno Setup then packs that signed program and
-calls `tools/codesign_windows.py` (its `SignTool`) to sign the uninstaller and
-`DriverInstaller-Setup.exe` itself while compiling; the build reads the Setup signature back
-before anything is hashed, so `SHA256SUMS` describes signed files. The decoded `.pfx` exists
+calls `tools/codesign_windows.py` (its `SignTool`, with `SignedUninstaller=yes`) while
+compiling, which signs Setup's engine (the copy that runs from `%TEMP%` during setup, and that
+is installed as the uninstaller) and the loader. The build then switches the loader's manifest
+to `requireAdministrator` and signs `DriverInstaller-Setup.exe` again, because that change
+invalidates the first signature; it reads the signature back before anything is hashed, so
+`SHA256SUMS` describes signed files. The decoded `.pfx` exists
 only in a private temporary folder during each signtool call and is overwritten and deleted
 afterwards, also on failure. The CI job checks `DriverInstaller.exe` from the unzipped portable
 archive and `DriverInstaller-Setup.exe` with `Get-AuthenticodeSignature` (must be `Valid`, our
@@ -63,10 +66,24 @@ and uninstaller again, and the release notes name the signer and thumbprint. Wit
 (forks, local builds) the build prints a notice and stays unsigned; with only one of them set, it
 fails.
 
+### Smart App Control (Windows 11, "Error 4551")
+
+Smart App Control blocks a program unless Microsoft's cloud service knows it to be safe or it
+carries a valid signature from a certificate Windows trusts. New releases have no cloud
+reputation, so without the secrets above every release is blocked on PCs with Smart App
+Control on, with "Unable to execute file in the temporary directory. Setup aborted. Error 4551"
+(`docs/TESTING_WINDOWS.md`, section 4d). It applies to every file that runs, including the
+engine Setup starts from `%TEMP%`, which is why that engine must be signed by iscc and not only
+the finished `DriverInstaller-Setup.exe`; the build workflow checks this on every signed build.
+It also applies to `.msi` packages, so a Windows Installer package is no way around a missing
+signature. What fixes it is a certificate from a public CA (below); a self-signed certificate,
+even one the user imports, does not.
+
 ## Getting the PFX secret
 
 A certificate from a public CA (OV/EV code signing, or Azure Trusted Signing) is what makes
-Windows trust the publisher on every PC. Note that CAs now issue new code-signing keys only on
+Windows trust the publisher on every PC, and the only thing that gets releases past Smart App
+Control. Note that CAs now issue new code-signing keys only on
 hardware tokens or cloud HSMs, which cannot be exported as a `.pfx`; those need a different
 signing step than this one. For testing, or for users who are told to trust your certificate,
 a self-signed one works:

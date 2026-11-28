@@ -283,3 +283,39 @@ def test_workflow_passes_the_secrets_and_verifies_signatures():
     for name in ("DriverInstaller-Setup.exe", "DriverInstaller-Windows-Portable.zip"):
         assert name in release
     assert "$SIGNER" in release and "$THUMBPRINT" in release and "driver-installer-windows.zip" not in text
+
+
+# ------------------------------------- Smart App Control: Setup's temporary engine (error 4551)
+def test_pfx_secret_with_line_breaks_and_spaces_is_accepted(pfx_b64):
+    """A secret pasted from `certutil -encode` or a wrapped base64 tool: 64-column lines, CRLF,
+    the BEGIN/END-less body with stray spaces. Whitespace is not part of base64 and is dropped."""
+    wrapped = "  " + "\r\n".join(pfx_b64[i:i + 64] for i in range(0, len(pfx_b64), 64)) + "\n\t "
+    assert cs.decode_pfx(wrapped) == base64.b64decode(pfx_b64)
+    env = {"WINDOWS_PFX_BASE64": wrapped, "WINDOWS_PFX_PASSWORD": "pw"}
+    cert = cs.configured(env)
+    assert cert is not None and "Driver Installer test" in cert.subject
+
+
+def test_setup_engine_and_uninstaller_are_signed_while_compiling():
+    """Setup.exe is only a loader: it copies Setup's engine to %TEMP%\\is-*.tmp\\<name>.tmp and
+    runs that, and installs the same engine as unins000.exe. Smart App Control judges those
+    copies too, so signing the finished Setup.exe alone is not enough (Inno Setup's
+    documentation says so). iscc must sign the engine itself: SignTool= plus
+    SignedUninstaller=yes, both active whenever the build has a certificate (/DSign)."""
+    iss = (ROOT / "packaging" / "windows" / "DriverInstaller.iss").read_text(encoding="utf-8")
+    block = iss[iss.index("#ifdef Sign"):iss.index("#endif", iss.index("#ifdef Sign"))]
+    assert "SignTool=disign" in block and "SignedUninstaller=yes" in block
+    assert iss.count("SignedUninstaller=") == 1 and iss.count("SignTool=") == 1
+    bw = load("build_windows")
+    cmd = bw.iscc_command(Path("ISCC.exe"), "1.2.3", Path("app"), Path("s.cmd"), Path("out"), None, True)
+    assert "/DSign" in cmd
+    sign_tool = next(c for c in cmd if c.startswith("/Sdisign="))
+    assert sign_tool.endswith(" $f") and "codesign_windows.py" in sign_tool       # Inno signs each file in place
+
+
+def test_ci_checks_the_temporary_engine_and_uninstaller_signatures():
+    text = (ROOT / ".github" / "workflows" / "build.yml").read_text()
+    install = text[text.index("Install with DriverInstaller-Setup.exe"):text.index("upload-artifact")]
+    assert "is-*.tmp" in install and "CheckTempEngine 'addtopath'" in install
+    assert "unins000.exe" in install and "$env:SIGNED -eq 'true'" in install
+    assert "error 4551" in install

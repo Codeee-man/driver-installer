@@ -248,7 +248,59 @@ jobs:
             if ($p.ExitCode -ne 0) { Get-Content "$env:RUNNER_TEMP\setup.log" -Tail 40; throw "Setup exited with $($p.ExitCode)" }
           }
           function OnPath { ((Get-ItemProperty $envKey).Path -split ';') -contains $dest }
-          Install 'addtopath'
+          # Smart App Control (Windows 11, error 4551) also judges the copy of Setup's engine that
+          # the loader runs from %TEMP%\is-*.tmp\, and the uninstaller. Catch the engine while
+          # Setup runs: it must carry Setup.exe's own signature (iscc's SignTool with
+          # SignedUninstaller=yes), or none at all in an unsigned build.
+          function SignerOf([string]$file) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $file
+            if ($sig.Status -eq 'NotSigned') { return 'unsigned' }
+            return "$($sig.SignerCertificate.Thumbprint) ($($sig.Status))"
+          }
+          function CheckTempEngine([string]$tasks) {
+            $before = @(Get-ChildItem $env:TEMP -Directory -Filter 'is-*.tmp' -ErrorAction SilentlyContinue).FullName
+            $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/TASKS=$tasks", "/LOG=$env:RUNNER_TEMP\setup.log" -PassThru
+            $engine = $null
+            $deadline = (Get-Date).AddSeconds(120)
+            while (-not $engine -and -not $p.HasExited -and (Get-Date) -lt $deadline) {
+              $engine = Get-ChildItem $env:TEMP -Directory -Filter 'is-*.tmp' -ErrorAction SilentlyContinue |
+                Where-Object { $before -notcontains $_.FullName } |
+                ForEach-Object { Get-ChildItem $_.FullName -Filter '*.tmp' -File -ErrorAction SilentlyContinue } | Select-Object -First 1
+              if (-not $engine) { Start-Sleep -Milliseconds 50 }
+            }
+            if (-not $engine) { $p.WaitForExit(); throw "Setup's temporary engine (%TEMP%\is-*.tmp\*.tmp) was never seen" }
+            # The loader writes the file, then runs it while keeping its own handle open: read it
+            # once the engine process exists (so the file is complete), sharing with that handle.
+            $copy = Join-Path $env:RUNNER_TEMP 'setup-engine.tmp.exe'
+            $copied = $false
+            $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+            while (-not $copied -and -not $p.HasExited -and (Get-Date) -lt $deadline) {
+              $running = Get-CimInstance Win32_Process -Filter "Name LIKE '%.tmp'" -ErrorAction SilentlyContinue |
+                Where-Object { $_.ExecutablePath -and (Split-Path (Split-Path $_.ExecutablePath -Parent) -Leaf) -eq $engine.Directory.Name }   # %TEMP% may be an 8.3 path
+              if ($running) {
+                try {
+                  $in = [IO.File]::Open($engine.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+                  try { $out = [IO.File]::Create($copy); try { $in.CopyTo($out) } finally { $out.Dispose() } } finally { $in.Dispose() }
+                  $copied = $true
+                } catch { "waiting for the engine: $($_.Exception.Message)" }
+              }
+              if (-not $copied) { Start-Sleep -Milliseconds 50 }
+            }
+            if (-not $copied) { $p.WaitForExit(); throw "could not read Setup's temporary engine $($engine.FullName) while it ran" }
+            $p.WaitForExit()
+            if ($p.ExitCode -ne 0) { Get-Content "$env:RUNNER_TEMP\setup.log" -Tail 40; throw "Setup exited with $($p.ExitCode)" }
+            $outer, $inner = (SignerOf $setup), (SignerOf $copy)
+            $uninstaller = SignerOf (Join-Path $dest 'unins000.exe')
+            "Setup.exe: $outer; temporary engine $($engine.Name): $inner; unins000.exe: $uninstaller"
+            if ($env:SIGNED -eq 'true') {
+              if ($outer -eq 'unsigned') { throw 'signing was configured but Setup.exe is unsigned' }
+              if ($inner -ne $outer) { throw "the temporary engine is not signed like Setup.exe: Smart App Control would block it (error 4551)" }
+              if ($uninstaller -ne $outer) { throw 'the uninstaller is not signed like Setup.exe' }
+            } elseif ("$outer$inner$uninstaller" -ne 'unsignedunsignedunsigned') {
+              throw 'an unsigned build carries a signature'
+            }
+          }
+          CheckTempEngine 'addtopath'
           foreach ($f in 'DriverInstaller.exe', 'driver-installer.cmd', 'unins000.exe', 'BUILD-INFO.txt') { if (-not (Test-Path (Join-Path $dest $f))) { throw "$f was not installed" } }
           if (-not (OnPath)) { throw 'the PATH task did not add the install folder to the system PATH' }
           if (-not (Test-Path $link)) { throw 'no Start menu shortcut' }

@@ -134,6 +134,39 @@ starts. `DriverInstaller-Setup.exe` installs without a download mark and with Us
 Read & Execute; the build workflow installs it and checks that a standard user can run the
 CLI and the GUI but cannot write into the folder.
 
+## 4d. "Unable to execute file in the temporary directory. Setup aborted." (Error 4551)
+
+In Czech: "Soubor v dočasném adresáři nelze spustit… Chyba 4551: Zásada řízení aplikací
+zablokovala tento soubor." This is **Smart App Control** (Windows 11), or an App Control for
+Business policy, refusing a program it does not trust.
+
+`DriverInstaller-Setup.exe` is a loader: it copies Inno Setup's engine to
+`%TEMP%\is-XXXXX.tmp\DriverInstaller-Setup.tmp` and runs it. Smart App Control lets a program
+run when Microsoft's cloud service knows it to be safe or, failing that, when it carries a
+valid signature from a certificate Windows trusts. A new release has no cloud reputation yet,
+so an **unsigned** build is blocked, at the latest when the engine starts. There is no
+per-app exception.
+
+- **Check the release.** `Get-AuthenticodeSignature .\DriverInstaller-Setup.exe` must show
+  `Valid`. `NotSigned` means the release was built without the signing secrets (the build log
+  says "building UNSIGNED executables"); only a release signed with a certificate from a public
+  CA fixes the error (`docs/SIGNING.md`). Signed releases sign the temporary engine and the
+  uninstaller as well: iscc signs them while compiling, and the build workflow catches the
+  engine in `%TEMP%` during its install test and checks it has Setup.exe's signature.
+- **Self-signed certificates do not help.** Smart App Control ignores certificates you trust
+  yourself, so importing the `.cer` changes nothing here.
+- **A Windows Installer `.msi` would not help either while unsigned:** Smart App Control judges
+  unsigned `.msi` packages the same way. Building one was considered and left out for that reason.
+- **Without a signed release:** use `DriverInstaller-Windows-Portable.zip` (unzip it and start
+  `DriverInstaller.exe`; Smart App Control may block that unsigned program just the same), or
+  turn Smart App Control off in Windows Security > App & browser control > Smart App Control,
+  install, and turn it back on. Recent Windows 11 updates allow turning it on again without
+  reinstalling Windows; on older builds turning it off is permanent. Decide that for yourself:
+  Microsoft treats it as a security feature, not a preference.
+- **Which file was blocked:** Event Viewer > Applications and Services Logs > Microsoft >
+  Windows > CodeIntegrity > Operational, events 3077/3033 (enforced) or 3076/3034 (audit).
+  `tools/diagnose_windows.ps1` also reports whether Smart App Control is on.
+
 ## 5. A real upgrade
 
 Only after section 4 passes: revert to `clean`, download a genuinely newer INF

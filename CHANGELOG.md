@@ -6,6 +6,43 @@ each tag's GitHub Release shows its section from this file above the downloads
 
 ## [Unreleased]
 
+### Documented
+- **"Unable to execute file in the temporary directory. Setup aborted. Error 4551"** on
+  Windows 11 is Smart App Control refusing an unsigned release (v1.2.1 and earlier were built
+  without the signing secrets). `docs/TESTING_WINDOWS.md` (section 4d), `docs/SIGNING.md` and the
+  README explain the cause, how to check a release's signature, which Code Integrity events show
+  the blocked file, and the workarounds. Only a release signed with a certificate from a public
+  CA avoids the error; a self-signed certificate does not, and an unsigned `.msi` would be
+  blocked the same way, so none was added.
+
+### Tests
+- The Windows release build now catches Setup's temporary engine
+  (`%TEMP%\is-*.tmp\DriverInstaller-Setup.tmp`) while Setup runs and checks it, and the
+  installed uninstaller, carry the same signature as `DriverInstaller-Setup.exe` when signing is
+  configured (none in an unsigned build). New unit tests pin that iscc signs the engine while
+  compiling (`SignTool=` plus `SignedUninstaller=yes` with `/DSign`), and that a
+  `WINDOWS_PFX_BASE64` with line breaks or spaces is accepted.
+
+## [1.2.1] - 2026-11-23
+
+### Removed
+- `docs/PHASE2.md`: its still-current content (rights split, module table, enforced rules,
+  what is and is not tested) is now in `docs/ARCHITECTURE.md`, which describes the actual
+  Python implementation instead of the original Rust/Tauri plan.
+- `src/gui.py`, a two-line re-export of `ui`; `cli.py gui` and the tests use `ui` directly.
+- Unused code: `tools/codesign_windows.verify_signed` (Setup is re-signed after its manifest
+  change) and a write-only status field in the window.
+
+### Changed
+- `tools/builder.py` is now `tools/build_manifest.py` (same options), next to `build_linux.py`
+  and `build_windows.py`. `tools/sign_manifest.py` uses its key loader, so it also accepts
+  Ed25519 PEM keys, and refuses an RSA or unreadable key instead of crashing. Both have tests.
+- PowerShell scripts that print a JSON result go through one helper (`common.powershell_json`);
+  the Windows Update fetch and install share one error path, and restore-point failures show
+  PowerShell's readable message instead of raw CLIXML.
+
+## [1.2.0] - 2026-11-23
+
 ### Added
 - **[ SETTINGS ]** replaces the theme toggle in the header: a compact dialog with the accent
   colour (Matrix Green `#00FF66`, Vivid Orange `#FF6B1A`, Cyan `#00E5FF`, Amber `#FFB000`,
@@ -30,22 +67,6 @@ each tag's GitHub Release shows its section from this file above the downloads
   `scan`, `instances` in `scan --json`). The merged entry keeps every instance ID and hardware
   ID, so update matching and `pnputil` still cover all of them.
 
-### Removed
-- `docs/PHASE2.md`: its still-current content (rights split, module table, enforced rules,
-  what is and is not tested) is now in `docs/ARCHITECTURE.md`, which describes the actual
-  Python implementation instead of the original Rust/Tauri plan.
-- `src/gui.py`, a two-line re-export of `ui`; `cli.py gui` and the tests use `ui` directly.
-- Unused code: `tools/codesign_windows.verify_signed` (Setup is re-signed after its manifest
-  change) and a write-only status field in the window.
-
-### Changed (tools)
-- `tools/builder.py` is now `tools/build_manifest.py` (same options), next to `build_linux.py`
-  and `build_windows.py`. `tools/sign_manifest.py` uses its key loader, so it also accepts
-  Ed25519 PEM keys, and refuses an RSA or unreadable key instead of crashing. Both have tests.
-- PowerShell scripts that print a JSON result go through one helper (`common.powershell_json`);
-  the Windows Update fetch and install share one error path, and restore-point failures show
-  PowerShell's readable message instead of raw CLIXML.
-
 ### Fixed
 - **No more false "administrator rights … UAC prompt was declined" message when Setup is first
   started.** Inno Setup's loader starts without rights (`asInvoker`) and restarts itself
@@ -67,6 +88,8 @@ each tag's GitHub Release shows its section from this file above the downloads
   ANSI code page (`GetACP`, cp1250 on Czech Windows, which `pnputil` uses) or the OEM one
   (`GetOEMCP`, cp852), whichever reads as text: "Systém nemůže nalézt uvedený soubor." instead of
   "SystÚm nem¨×e …".
+- The UPDATE AVAILABLE button sits on the left, next to LOG; the title stays centred whether
+  or not it is shown.
 
 ## [1.1.5] - 2026-11-23
 
