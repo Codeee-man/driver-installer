@@ -6,7 +6,7 @@ a dry-run default.
 
 ```
 pip install cryptography PySide6 pytest
-python -m pytest -q                                  # 460 tests, no admin rights or internet needed
+python -m pytest -q                                  # 519 tests, no admin rights or internet needed
 
 python src/cli.py scan                               # hardware vs. manifest (table, or --json)
 python src/cli.py check --notify                     # exit 0 up to date, 1 updates, 2+ error
@@ -26,6 +26,25 @@ startup; every change applies at once and is remembered in `ui.json`
 their green / amber / red whatever the accent.
 
 ![The Settings dialog](docs/img/ui-settings.png)
+
+**BIOS, UEFI and firmware updates are never installed on Windows.** Windows Update can offer
+firmware as a "driver" (for example *HP Inc. Firmware Driver Update* with `CAPSULE.inf`). Only
+Windows Update itself stages such a capsule safely (AC power, battery, BitLocker, sequencing);
+added with `pnputil` it can leave the PC in BIOS recovery after the restart. Such updates are
+shown as **PROTECTED**, cannot be selected (not even by "Select all"), are never downloaded, and
+the elevated installer refuses any package whose `.inf` turns out to be firmware (Firmware
+class, `UEFI\RES_` hardware IDs, capsule settings or `.cap` payloads), whatever the plan says.
+Install firmware through Windows Update or the manufacturer's utility, with AC power connected.
+On Linux, fwupd remains the firmware updater.
+
+**Driver dependencies.** Neither Windows Update nor the Microsoft Update Catalog publishes which
+drivers need which. What they do publish is used: superseded updates are skipped, bundled parts
+and restart behaviour are logged, and the catalog's "replaced by" list is read when its details
+page shows one (and logged as unknown when it does not). Before installing, the elevated helper
+reads every package's `.inf` files: a missing `Include=` prerequisite is refused by name;
+packages are installed providers first, then system/bus/storage, device, Extension and
+SoftwareComponent drivers; a dependency cycle is refused; and a package whose prerequisite
+needs a restart (pnputil 3010) waits for that restart. The order and every check are in LOG.
 
 Identical devices are shown once: Windows lists every logical CPU as its own device, so a
 16-thread CPU is one row marked `×16` (`x16` in `scan`). The merged entry keeps all 16 instance

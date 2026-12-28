@@ -29,9 +29,10 @@ machine with Windows Update blocked by policy); results on physical hardware are
 from __future__ import annotations
 
 import re
+import shutil
 from pathlib import Path
 
-from .. import common, trust
+from .. import common, firmware, trust
 from ..model import Device, is_newer, normalise_windows_id
 
 SEARCH_CRITERIA = "IsInstalled=0 and Type='Driver' and IsHidden=0"
@@ -54,10 +55,17 @@ try {
   $out.updates = @($result.Updates | ForEach-Object {
     $u = $_
     $urls = @($u.DownloadContents | ForEach-Object { $_.DownloadUrl }) + @($u.BundledUpdates | ForEach-Object { $_.DownloadContents | ForEach-Object { $_.DownloadUrl } })
+    $ib = $u.InstallationBehavior
     [ordered]@{ UpdateID = $u.Identity.UpdateID; Title = $u.Title; DriverHardwareID = $u.DriverHardwareID
       DriverClass = $u.DriverClass; DriverProvider = $u.DriverProvider; DriverManufacturer = $u.DriverManufacturer
       DriverModel = $u.DriverModel; DriverVerDate = $(if ($u.DriverVerDate) { $u.DriverVerDate.ToString('yyyy-MM-dd') })
-      MaxDownloadSize = [int64]$u.MaxDownloadSize; Urls = @($urls | Where-Object { $_ }) } })
+      MaxDownloadSize = [int64]$u.MaxDownloadSize; Urls = @($urls | Where-Object { $_ })
+      Categories = @($u.Categories | ForEach-Object { $_.Name })
+      SupersededUpdateIDs = @($u.SupersededUpdateIDs | ForEach-Object { "$_" })
+      BundledUpdates = @($u.BundledUpdates | ForEach-Object { [ordered]@{ UpdateID = $_.Identity.UpdateID; Title = $_.Title } })
+      RebootRequired = [bool]$u.RebootRequired
+      RebootBehavior = $(if ($ib) { [int]$ib.RebootBehavior }); Impact = $(if ($ib) { [int]$ib.Impact })
+      RequiresNetworkConnectivity = $(if ($ib) { [bool]$ib.RequiresNetworkConnectivity }) } })
 } catch {
   $out.error = "$($_.Exception.Message) (0x{0:X8})" -f $_.Exception.HResult
 }
@@ -102,6 +110,9 @@ try {
   $found = $session.CreateUpdateSearcher().Search("UpdateID='" + $env:SD_UPDATE_ID + "'")
   if ($found.Updates.Count -lt 1) { throw 'Windows Update no longer offers this update to this PC' }
   $u = $found.Updates.Item(0)
+  $out.title = $u.Title; $out.driverClass = $u.DriverClass; $out.driverHardwareId = $u.DriverHardwareID
+  $out.categories = @($u.Categories | ForEach-Object { $_.Name })
+  if ($u.DriverClass -eq 'Firmware' -or "$($u.DriverHardwareID)" -like 'UEFI\RES_*') { $out.stage = 'firmware check'; throw 'firmware update: not handed over' }
   try { if (-not $u.EulaAccepted) { $u.AcceptEula() } } catch { }
   $out.downloaded = [bool]$u.IsDownloaded
   if (-not $u.IsDownloaded) {
@@ -200,8 +211,20 @@ def fetch_payload(update_id: str, dest_dir: Path, max_size: int) -> list[Path]:
         raise WindowsUpdateError("malformed update id")
     dest_dir.mkdir(parents=True, exist_ok=True)
     common.audit("wua.fetch.start", update=update_id, elevated=_elevated())
-    data = _agent_result(_FETCH_SCRIPT, {"SD_UPDATE_ID": update_id, "SD_DEST": str(dest_dir)},
-                         update_id, "wua.fetch.failed", "Windows Update Agent ")
+    try:
+        data = _agent_result(_FETCH_SCRIPT, {"SD_UPDATE_ID": update_id, "SD_DEST": str(dest_dir)},
+                             update_id, "wua.fetch.failed", "Windows Update Agent ")
+    except WindowsUpdateError as exc:
+        if exc.stage == "firmware check":
+            common.audit("firmware.blocked", layer="helper", update=update_id, reason="Windows Update lists it as firmware")
+            raise firmware.FirmwareBlocked("Windows Update lists it as firmware (Firmware class or a UEFI\\RES_ target)") from None
+        raise
+    why = firmware.wua_reason({"DriverClass": data.get("driverClass"), "DriverHardwareID": data.get("driverHardwareId"),
+                               "Title": data.get("title"), "Categories": data.get("categories")})
+    if why:                                  # what the agent itself says, not what the plan says
+        shutil.rmtree(dest_dir, ignore_errors=True)
+        common.audit("firmware.blocked", layer="helper", update=update_id, title=data.get("title"), reason=why)
+        raise firmware.FirmwareBlocked(why)
     root = dest_dir.resolve()
     # Trust the folder, not the list the script printed: only regular files really inside it.
     files = sorted(f for f in root.rglob("*") if f.is_file() and not f.is_symlink() and root in f.resolve().parents)
@@ -224,8 +247,12 @@ try {
   $session.ClientApplicationID = 'driver-installer'
   $found = $session.CreateUpdateSearcher().Search("UpdateID='" + $env:SD_UPDATE_ID + "'")
   if ($found.Updates.Count -lt 1) { throw 'Windows Update no longer offers this update to this PC' }
+  $one = $found.Updates.Item(0)
+  # Never through this tool: BIOS/UEFI/firmware (the caller refuses these too).
+  if ($one.DriverClass -eq 'Firmware' -or "$($one.DriverHardwareID)" -like 'UEFI\RES_*' -or
+      $one.Title -match '(?i)\b(firmware|bios|uefi|capsule)\b') { $out.stage = 'firmware check'; throw 'firmware update: refused' }
   $todo = New-Object -ComObject Microsoft.Update.UpdateColl
-  [void]$todo.Add($found.Updates.Item(0))
+  [void]$todo.Add($one)
   if (-not $found.Updates.Item(0).IsDownloaded) {
     $out.stage = 'download'
     $d = $session.CreateUpdateDownloader(); $d.Updates = $todo; [void]$d.Download()
@@ -247,7 +274,9 @@ $out | ConvertTo-Json -Compress
 
 def install_update(update_id: str) -> str:
     """Install one update with the Windows Update Agent's own installer (as administrator).
-    Returns "installed" or "reboot-required"; raises WindowsUpdateError."""
+    Refuses firmware itself (DriverClass Firmware, UEFI\\RES_ target, a firmware title) before
+    downloading or installing anything. Returns "installed" or "reboot-required"; raises
+    WindowsUpdateError."""
     if not _GUID.match(update_id or ""):
         raise WindowsUpdateError("malformed update id")
     common.audit("wua.install.start", update=update_id)
@@ -299,7 +328,39 @@ def to_package(update: dict, device: Device, version: str) -> dict:
     }
     if update.get("DriverVerDate"):
         package["release_date"] = str(update["DriverVerDate"])
+    package["wua"] = source_metadata(update)
+    if package["wua"]["reboot_behavior"] == 1 or update.get("RebootRequired"):
+        package["install"]["reboot_required"] = True
+    why = firmware.wua_reason(update) or firmware.device_reason(device)
+    if why:
+        package["firmware"] = why
     return package
+
+
+REBOOT_BEHAVIOR = {0: "never reboots", 1: "always requires a restart", 2: "can request a restart"}
+IMPACT = {0: "normal", 1: "minor", 2: "requires exclusive handling"}
+
+
+def _ids(value) -> list[str]:
+    items = value if isinstance(value, list) else [value] if value else []
+    return [str(i).lower() for i in items if _GUID.match(str(i).lower())]
+
+
+def source_metadata(update: dict) -> dict:
+    """What the Windows Update Agent says about an update beyond the driver itself: the updates
+    it supersedes, the parts it bundles, and how it installs. Recorded on the package and in
+    the log; WUA publishes no dependencies between different drivers."""
+    bundled = update.get("BundledUpdates") or []
+    bundled = bundled if isinstance(bundled, list) else [bundled]
+    behavior, impact = update.get("RebootBehavior"), update.get("Impact")
+    return {"supersedes": _ids(update.get("SupersededUpdateIDs")),
+            "bundled": [{"update_id": str(b.get("UpdateID") or "").lower(), "title": str(b.get("Title") or "")[:200]}
+                        for b in bundled if isinstance(b, dict)],
+            "reboot_required": bool(update.get("RebootRequired")),
+            "reboot_behavior": behavior if isinstance(behavior, int) else None,
+            "reboot_behavior_text": REBOOT_BEHAVIOR.get(behavior, "not reported"),
+            "impact": impact if isinstance(impact, int) else None,
+            "impact_text": IMPACT.get(impact, "not reported")}
 
 
 def discover(devices: list[Device], data: dict | None = None) -> tuple[list[tuple[Device, dict]], list[str]]:
@@ -311,20 +372,37 @@ def discover(devices: list[Device], data: dict | None = None) -> tuple[list[tupl
     notes = policy_notes(data.get("policy"))
     index = _device_index(devices)
     found, skipped = [], []
+    # An offered update that another offered update supersedes is never the one to install.
+    superseded_by: dict[str, str] = {}
+    for update in data["updates"]:
+        for old in _ids(update.get("SupersededUpdateIDs")):
+            superseded_by.setdefault(old, str(update.get("Title") or update.get("UpdateID") or ""))
     for update in data["updates"]:
         uid, title = str(update.get("UpdateID") or "").lower(), str(update.get("Title") or "")
         hwid = str(update.get("DriverHardwareID") or "").upper()
         version = title_version(title)
         device = index.get(hwid)
         reason = ("malformed update id" if not _GUID.match(uid)
+                  else f"superseded by {superseded_by[uid]}, which Windows Update also offers" if uid in superseded_by
                   else f"no scanned device has hardware ID {hwid or '(none)'}" if device is None
                   else "no version in the update title" if not version
                   else f"{version} is not newer than the installed {device.driver_version}"
                   if not is_newer(version, device.driver_version) else "")
         if reason:
             skipped.append({"title": title, "hardware_id": hwid, "reason": reason})
+            if uid in superseded_by:
+                common.audit("wua.superseded", update=uid, title=title, superseded_by=superseded_by[uid])
             continue
-        found.append((device, to_package(update, device, version)))
+        package = to_package(update, device, version)
+        meta = package["wua"]
+        common.audit("wua.metadata", update=uid, title=title, supersedes=meta["supersedes"],
+                     bundled=[b["title"] or b["update_id"] for b in meta["bundled"]],
+                     reboot=meta["reboot_behavior_text"], impact=meta["impact_text"],
+                     dependencies="not published by Windows Update; checked from the .inf files before installing")
+        if package.get("firmware"):
+            common.audit("firmware.blocked", layer="discovery", source="windows-update", update=uid, title=title,
+                         device=device.name, reason=package["firmware"])
+        found.append((device, package))
     common.audit("wua.done", offered=len(data["updates"]), matched=len(found), skipped=skipped,
                  result=RESULT_CODES.get(data.get("resultCode"), data.get("resultCode")), policy=data.get("policy"),
                  notes=notes)

@@ -12,12 +12,12 @@ from __future__ import annotations
 
 import json
 
-from . import common
+from . import common, firmware
 
 # Events shown by --debug (prefix match). Everything is still in the audit log.
 DEBUG_PREFIXES = ("scan.", "wmi.", "catalog.", "wua.", "discovery.", "drivers.", "fwupd.", "blocklist.",
                   "verify.", "signature.", "net.", "exec", "plan", "restore.", "install.", "helper.", "elevation.",
-                  "apply.", "elevated.")
+                  "apply.", "elevated.", "firmware.", "dependencies.")
 ELEVATED = "elevated."          # events the administrator run recorded, replayed by engine.forward_helper_log
 
 
@@ -101,6 +101,41 @@ def describe(rec: dict) -> list[str]:
     if event == "wua.fetch.done":
         return [f"Windows Update Agent handed over {data.get('file')} ({data.get('size')} bytes"
                 + (", already downloaded by Windows" if data.get("already_downloaded") else "") + ")"]
+    if event == "firmware.blocked":
+        what = data.get("title") or data.get("name") or data.get("update") or data.get("package") or data.get("item")
+        return [f"BIOS/UEFI firmware update blocked ({data.get('layer')}): {what}: {data.get('reason')}",
+                firmware.MESSAGE]
+    if event in ("wua.superseded", "catalog.superseded"):
+        return [f"skipped {data.get('title') or data.get('update')}: superseded by "
+                f"{data.get('superseded_by')}, which is offered too"]
+    if event == "wua.metadata":
+        lines = [f"{data.get('title')}: restart: {data.get('reboot')}; impact: {data.get('impact')}"]
+        if data.get("supersedes"):
+            lines.append(f"supersedes {len(data['supersedes'])} older update(s)")
+        if data.get("bundled"):
+            lines.append("bundles: " + ", ".join(map(str, data["bundled"][:5])))
+        lines.append(f"dependencies: {data.get('dependencies')}")
+        return lines
+    if event == "catalog.metadata":
+        return [f"{data.get('title')}: {data.get('classification') or 'no classification'}; supersedence "
+                f"{data.get('supersedence')}" + (f"; replaces {len(data['supersedes'])}" if data.get("supersedes") else ""),
+                f"dependencies: {data.get('dependencies')}"]
+    if event == "dependencies.checked":
+        parts = [f"{k} {', '.join(data[k])}" for k in ("include", "needs", "add_component", "component_ids",
+                                                         "swc_ids", "copy_inf") if data.get(k)]
+        lines = [f"{data.get('package')}: {', '.join(data.get('infs') or []) or 'no .inf'} "
+                 f"({', '.join(data.get('classes') or []) or 'no class'})" + (f"; {'; '.join(parts)}" if parts else
+                                                                              "; no dependencies declared")]
+        if data.get("missing"):
+            lines.append("not on this PC: " + ", ".join(data["missing"]))
+        return lines
+    if event == "dependencies.order":
+        return ["install order: " + " -> ".join(data.get("order") or []) or "nothing to order",
+                str(data.get("note") or "")]
+    if event == "dependencies.cycle":
+        return ["dependency cycle, refused: " + ", ".join(map(str, data.get("packages") or []))]
+    if event == "dependencies.deferred":
+        return [f"{data.get('name')}: deferred until after a restart (waiting for {', '.join(data.get('waiting_for') or [])})"]
     return [json.dumps(data, default=str, ensure_ascii=False)[:400]]
 
 

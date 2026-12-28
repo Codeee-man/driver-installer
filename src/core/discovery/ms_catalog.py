@@ -36,7 +36,7 @@ import time
 import urllib.parse
 from html.parser import HTMLParser
 
-from .. import common, trust, verifier
+from .. import common, firmware, trust, verifier
 from ..common import VerificationError
 from ..model import Device, is_newer, parse_version
 
@@ -75,6 +75,10 @@ class CatalogDetails:
     provider: str = ""
     driver_class: str = ""
     version_date: str = ""
+    classification: str = ""
+    superseded_by: list[str] = dataclasses.field(default_factory=list)   # update IDs that replace this one
+    supersedes: list[str] = dataclasses.field(default_factory=list)      # update IDs this one replaces
+    supersedence_shown: bool = False   # the page had the "replaced by" / "replaces" sections at all
 
 
 @dataclasses.dataclass
@@ -168,6 +172,35 @@ def parse_search(html: str) -> list[CatalogEntry]:
     return entries
 
 
+_SUPERSEDE_SECTIONS = {
+    "superseded_by": (re.compile(r"id=[\"']supersededbyInfo[\"']", re.I),
+                      re.compile(r"replaced by the following updates?", re.I)),
+    "supersedes": (re.compile(r"id=[\"']supersedesInfo[\"']", re.I),
+                   re.compile(r"replaces the following updates?", re.I)),
+}
+_UPDATE_LINK = re.compile(r"updateid=([0-9a-fA-F-]{36})")
+
+
+def _supersedence(html: str, which: str) -> tuple[bool, list[str]]:
+    """(section present, update IDs listed in it) for "replaced by" / "replaces". The section
+    ends where the next of these sections, or the next labelled field, begins."""
+    by_id, by_label = _SUPERSEDE_SECTIONS[which]
+    m = by_id.search(html) or by_label.search(html)
+    if not m:
+        return False, []
+    rest = html[m.end():]
+    other_id, other_label = _SUPERSEDE_SECTIONS["supersedes" if which == "superseded_by" else "superseded_by"]
+    stops = [x.start() for x in (other_id.search(rest), other_label.search(rest),
+                                 re.search(r"class=[\"']labelTitle[\"']", rest, re.I)) if x]
+    chunk = rest[:min(stops)] if stops else rest[:20000]
+    ids = []
+    for uid in _UPDATE_LINK.findall(chunk):
+        uid = uid.lower()
+        if _GUID.match(uid) and uid not in ids:
+            ids.append(uid)
+    return True, ids
+
+
 def parse_details(html: str) -> CatalogDetails:
     text = _Text()
     text.feed(html)
@@ -185,8 +218,11 @@ def parse_details(html: str) -> CatalogDetails:
     for hwid in _HWID.findall(flat):
         if hwid.upper() not in ids:
             ids.append(hwid.upper())
+    shown_by, superseded_by = _supersedence(html, "superseded_by")
+    shown_of, supersedes = _supersedence(html, "supersedes")
     return CatalogDetails(archs, ids, field("Driver Provider") or field("Company"), field("Driver Class"),
-                          _iso_date(field("Version Date")))
+                          _iso_date(field("Version Date")), field("Classification"), superseded_by, supersedes,
+                          shown_by or shown_of)
 
 
 def _digest_hex(value: str, length: int) -> str:
@@ -413,6 +449,7 @@ def best_update(device: Device, client: CatalogClient, *, arch: str | None = Non
                 candidates.append(e)
         candidates.sort(key=lambda e: (parse_version(e.version), e.last_updated), reverse=True)
         step["candidates"] = len(candidates)
+        offered = {e.update_id for e in entries}
         for n, entry in enumerate(candidates):
             if n >= MAX_DETAILS:
                 skip(f"not examined (only the {MAX_DETAILS} newest are checked)")
@@ -424,10 +461,29 @@ def best_update(device: Device, client: CatalogClient, *, arch: str | None = Non
             if info.hardware_ids and not mine & set(info.hardware_ids):
                 skip("this device's hardware IDs are not in the driver's supported list")
                 continue
+            newer = [uid for uid in info.superseded_by if uid in offered]
+            if newer:
+                skip("superseded by a newer update the catalog also lists for this hardware")
+                common.audit("catalog.superseded", device=device.name, update=entry.update_id, title=entry.title,
+                             superseded_by=newer)
+                continue
+            common.audit("catalog.metadata", device=device.name, update=entry.update_id, title=entry.title,
+                         classification=info.classification or entry.classification, driver_class=info.driver_class,
+                         architectures=info.architectures, supersedes=info.supersedes, superseded_by=info.superseded_by,
+                         supersedence=("shown on the details page" if info.supersedence_shown else
+                                       "not shown on the details page: unknown, not assumed to be none"),
+                         dependencies="not published by the catalog; checked from the .inf files before installing")
             step["chosen"] = {"update_id": entry.update_id, "version": entry.version, "title": entry.title}
             common.audit("catalog.device", device=device.name, installed=device.driver_version, steps=steps,
                          outcome=f"update {entry.version}")
-            return to_package(entry, info, device, query, arch)
+            package = to_package(entry, info, device, query, arch)
+            why = (firmware.catalog_reason(entry.title, info.classification or entry.classification,
+                                           info.driver_class, info.hardware_ids) or firmware.device_reason(device))
+            if why:
+                package["firmware"] = why
+                common.audit("firmware.blocked", layer="discovery", source="ms-catalog", update=entry.update_id,
+                             title=entry.title, device=device.name, reason=why)
+            return package
     outcome = "no PCI/USB hardware ID to search for" if not queries else "no newer driver that fits"
     common.audit("catalog.device", device=device.name, installed=device.driver_version, steps=steps, outcome=outcome)
     return None

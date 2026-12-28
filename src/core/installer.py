@@ -15,7 +15,7 @@ import stat
 import zipfile
 from pathlib import Path
 
-from . import common, elevation, verifier
+from . import common, elevation, firmware, verifier
 from .security import loldrivers
 from .common import ElevationError, InstallError
 
@@ -153,7 +153,7 @@ def build_package_dir(files: list[Path], root: Path, out: Path) -> Path:
         _merge_cab(cab, folder, out, f"cab{n:02d}")
     if not list(out.rglob("*.inf")):
         for n, inner in enumerate(f for f in sorted(out.rglob("*")) if f.is_file() and is_cabinet(f)):
-            _merge_cab(inner, inner.parent, out, f"inner{n:02d}")       # e.g. a firmware .cab inside the update .cab
+            _merge_cab(inner, inner.parent, out, f"inner{n:02d}")       # a .cab nested inside the update .cab
     if not list(out.rglob("*.inf")):
         got = ", ".join(f"{f.name} ({f.stat().st_size} bytes{', cabinet' if is_cabinet(f) else ''})" for f in files[:8])
         raise InstallError(f"Windows Update handed over no driver package (.inf) for this update: {got}. "
@@ -242,29 +242,40 @@ def unpack_package(path: Path, fmt: str, dest: Path) -> None:
         raise InstallError(f"pnputil needs a .cab, .zip or unpacked driver package, not .{fmt}")
 
 
+def extract_dir(pkg: dict, workdir: Path) -> Path:
+    """Where _prepare_pnputil unpacks a package (the helper reads its .inf files from there)."""
+    return Path(workdir) / ("extract-" + re.sub(r"[^a-z0-9]", "_", pkg["id"]))
+
+
 def _prepare_pnputil(pkg: dict, path: Path, workdir: Path, blocklist=None) -> list[str]:
-    """Unpack, run the LOLDrivers check on every .sys, check the catalog signer and locate
-    the .inf. Changes nothing outside `workdir`. Raises loldrivers.SecurityAlert on a hit."""
+    """Unpack, refuse firmware, run the LOLDrivers check on every .sys, check the catalog
+    signer and locate the .inf. Changes nothing outside `workdir`. Raises
+    firmware.FirmwareBlocked for BIOS/UEFI/firmware packages (whatever the plan claims) and
+    loldrivers.SecurityAlert on a blocklist hit."""
     art, inst = pkg["artifact"], pkg["install"]
-    extract_dir = Path(workdir) / ("extract-" + re.sub(r"[^a-z0-9]", "_", pkg["id"]))
-    extract_dir.mkdir(parents=True, exist_ok=False)
-    unpack_package(path, art["format"], extract_dir)
+    unpacked = extract_dir(pkg, workdir)
+    unpacked.mkdir(parents=True, exist_ok=False)
+    unpack_package(path, art["format"], unpacked)
+    why = firmware.folder_reason(unpacked) or firmware.package_reason(pkg)
+    if why:
+        common.audit("firmware.blocked", layer="helper", package=pkg["id"], name=pkg.get("name", ""), reason=why)
+        raise firmware.FirmwareBlocked(why)
     if blocklist is not None:
-        loldrivers.check_directory(extract_dir, blocklist)       # BYOVD gate, before anything else
+        loldrivers.check_directory(unpacked, blocklist)       # BYOVD gate, before anything else
     sig = art["signature"]
     if sig["type"] == "authenticode" and sig.get("target", "artifact") == "catalog":
         # Only a package the helper itself received from the Windows Update Agent (engine
         # sets acquire, the plan cannot) is judged with Windows Update as the trust anchor.
-        verifier.verify_catalogs(extract_dir, sig["subject"], sig.get("certificate_thumbprint"),
+        verifier.verify_catalogs(unpacked, sig["subject"], sig.get("certificate_thumbprint"),
                                  windows_update=art.get("acquired_by_helper") == "windows-update-agent")
     if inst.get("inf_path"):
-        inf = (extract_dir / inst["inf_path"].replace("\\", "/")).resolve()
-        if extract_dir.resolve() not in inf.parents or not inf.is_file():
+        inf = (unpacked / inst["inf_path"].replace("\\", "/")).resolve()
+        if unpacked.resolve() not in inf.parents or not inf.is_file():
             raise InstallError(f"{pkg['id']}: {inst['inf_path']} is not in the driver package")
         return ["pnputil", "/add-driver", str(inf), "/install"]
-    if not list(extract_dir.rglob("*.inf")):
+    if not list(unpacked.rglob("*.inf")):
         raise InstallError(f"{pkg['id']}: the driver package contains no .inf file")
-    return ["pnputil", "/add-driver", str(extract_dir / "*.inf"), "/subdirs", "/install"]
+    return ["pnputil", "/add-driver", str(unpacked / "*.inf"), "/subdirs", "/install"]
 
 
 def prepare(pkg: dict, path: Path | None, workdir: Path | None, blocklist=None) -> list[str]:

@@ -37,7 +37,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from core import common, engine, manifest, verifier  # noqa: E402
+from core import common, engine, firmware, manifest, verifier  # noqa: E402
 from core.common import (EXIT_ELEVATION, EXIT_FAILED, EXIT_NOT_CONFIRMED, EXIT_OK, EXIT_REFUSED,  # noqa: E402,F401
                          ElevationError, InstallError, VerificationError)
 
@@ -177,14 +177,19 @@ def shown_name(device) -> str:
 
 def print_scan(devices, updates, have_manifest: bool) -> None:
     pending = {id(u.device) for u in updates}
-    rows = [[shown_name(u.device), u.installed or "-", u.available, "UPDATE", update_id(u)] for u in updates]
+    rows = [[shown_name(u.device), u.installed or "-", u.available,
+             "PROTECTED (BIOS/firmware)" if u.status == "blocked" else "UPDATE", update_id(u)] for u in updates]
     for d in devices:
         if id(d) not in pending:
             state = "; ".join(d.notes) if d.notes else ("up to date" if have_manifest and d.driver_version else "-")
             rows.append([shown_name(d), d.driver_version or "-", "-", state, d.hardware_ids[0] if d.hardware_ids else "-"])
     print(table(["DEVICE", "INSTALLED", "AVAILABLE", "STATUS", "ID"], rows, [44, 24, 16, 30, 40]))
-    print(f"\n{len(devices)} devices, {len(updates)} update(s) available."
+    protected = [u for u in updates if u.status == "blocked"]
+    print(f"\n{len(devices)} devices, {len(updates) - len(protected)} update(s) available."
           + ("" if have_manifest else " No manifest loaded."))
+    if protected:
+        print(f"{len(protected)} BIOS/firmware update(s) shown as PROTECTED are never installed by this tool. "
+              + firmware.MESSAGE)
 
 
 def print_updates(updates) -> None:

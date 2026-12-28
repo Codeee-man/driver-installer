@@ -377,9 +377,12 @@ class MainWindow(QMainWindow):
         if c["not_checked"]:
             return (f"{c['updates']} update(s) found · {c['not_checked']} of {c['devices']} devices "
                     "could not be checked")
+        firmware_note = (f" · {c['protected']} BIOS/firmware update(s) protected: install through Windows Update "
+                         "or the manufacturer's utility" if c["protected"] else "")
         if c["updates"] == 0:
-            return f"{c['devices']} devices · everything is up to date."
-        return f"{c['updates']} update(s) found · {c['selected']} selected · {c['devices']} devices"
+            return f"{c['devices']} devices · everything is up to date." + firmware_note if not c["protected"] else \
+                f"{c['devices']} devices · no installable updates" + firmware_note
+        return f"{c['updates']} update(s) found · {c['selected']} selected · {c['devices']} devices" + firmware_note
 
     def show_notes(self) -> bool:
         if self.ctx.notes:
@@ -559,9 +562,10 @@ class MainWindow(QMainWindow):
         self.model.apply_outcomes(items)
         good = [i for i in items if i.get("status") in ("installed", "reboot-required", "no-op")]
         blocked = [i for i in items if i.get("status") == "refused"]
-        failed = [i for i in items if i not in good and i not in blocked]
+        deferred = [i for i in items if i.get("status") == "deferred"]
+        failed = [i for i in items if i not in good and i not in blocked and i not in deferred]
         parts = [f"{len(good)} installed"] + ([f"{len(blocked)} blocked"] if blocked else []) + \
-                ([f"{len(failed)} failed"] if failed else [])
+                ([f"{len(deferred)} after restart"] if deferred else []) + ([f"{len(failed)} failed"] if failed else [])
         text = ", ".join(parts) + "." + (" Restart to finish." if result.get("reboot_required") else "")
         first = next(iter(blocked + failed), None)
         if first:

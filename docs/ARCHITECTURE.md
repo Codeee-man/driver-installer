@@ -60,6 +60,8 @@ then prefers as the helper.
 | `core/restore.py` | `Checkpoint-Computer … DEVICE_DRIVER_INSTALL`, `timeshift --create`, `snapper create`; reports created / existing / unavailable / failed. |
 | `core/elevation.py` | Which helper to elevate; `IsUserAnAdmin`, `ShellExecuteExW` verb `runas`, `pkexec` / `sudo`. |
 | `core/manifest.py`, `core/trust.py` | Manifest schema checks, signature, expiry and rollback; pinned manifest keys (no flag or environment variable can add one). |
+| `core/firmware.py` | BIOS/UEFI/firmware recognition for devices, Windows Update offers, catalog entries and staged `.inf` files; never installed on Windows. |
+| `core/dependencies.py` | `.inf` reading (UTF-16/UTF-8/ANSI) and dependency directives, missing-prerequisite gate, safe install order, cycle refusal. |
 | `core/common.py` | Command runner (`run`, `powershell`, output decoding in the ANSI/OEM code pages), the audit log, local-time stamps. |
 | `core/diagnostics.py`, `core/updates.py` | LOG drawer text for audit records; the optional startup check for a newer release. |
 | `ui/` | PySide6 window: one Matrix design with accent and font presets (`theme.py`, `settings.py`, `settings_dialog.py`), table model and painted cells, dialogs, background workers. |
@@ -83,8 +85,16 @@ then prefers as the helper.
    stops the install until the user agrees.
 7. **Snapshot**: System Restore point or Timeshift/snapper. If none can be created the user
    must explicitly agree.
-8. **Install**: `pnputil` (with the Windows Update Agent's own installer as fallback for its
-   packages), fwupd, or the package manager.
+8. **Firmware gate** (Windows): every staged `.inf` is inspected; Class `Firmware`, the Firmware
+   ClassGuid `{f2e7dd72-6468-4e36-b6f1-6488f42c1b52}`, `UEFI\RES_` (ESRT) hardware IDs,
+   `FirmwareId`/`FirmwareFilename`/`Esrt` settings, `.cap`/`.fw` payloads or a `CAPSULE.inf`
+   refuse the package. For Windows Update items the helper also asks the agent itself for the
+   update's driver class and target. Neither the plan nor the front end can turn this off.
+9. **Dependencies**: the packages' `.inf` files are read (see section 5a). Missing `Include=`
+   prerequisites and cycles are refused, the rest is ordered.
+10. **Install**: `pnputil` (with the Windows Update Agent's own installer as fallback for its
+   packages, never for firmware), fwupd, or the package manager. A package whose prerequisite
+   ended with "restart required" is deferred until after the restart.
 
 A SHA-256 published next to a file on the same server proves only that the download was not
 corrupted; authenticity comes from steps 1 and 5.
@@ -103,6 +113,28 @@ corrupted; authenticity comes from steps 1 and 5.
 - **No vendor `.exe` installers**: their silent switches differ per vendor and they run arbitrary
   code as administrator. Windows packages are INF driver packages (`.cab` or `.zip`). On Linux,
   vendor `.run` installers are never used; the package manager is.
+
+## 5a. Firmware and dependencies: what each source can tell
+
+**Firmware** is recognised by three layers, each enough on its own: discovery (WMI `PNPClass`
+or ClassGuid Firmware, `UEFI\RES_` hardware IDs, Windows Update `DriverClass` Firmware or a
+`UEFI\RES_` target, catalog classification or driver class, and titles naming System, Device or
+EC firmware, BIOS, UEFI or a firmware driver update), the window (PROTECTED rows that cannot be
+selected), and the helper (section 4, step 8). Discovery never downloads firmware. Every rule
+only refuses more; a false positive costs one update the user installs another way.
+
+**Dependencies.** No source publishes a dependency graph between different drivers. Used:
+
+| Source | What it exposes | How it is used |
+|---|---|---|
+| Windows Update Agent | `SupersededUpdateIDs`, `BundledUpdates`, `RebootRequired`, `InstallationBehavior` (`RebootBehavior`, `Impact`), `DriverClass`, `DriverHardwareID` | an offered update superseded by another offered update is skipped; bundles, restart behaviour and impact are recorded and logged |
+| Microsoft Update Catalog details page | classification, architecture, supported hardware IDs, and, when the page shows them, "replaced by" / "replaces" | a candidate replaced by another update listed for the same hardware is skipped; firmware classifications are flagged; a page without supersedence is logged as unknown, not as none |
+| The package's `.inf` files (helper) | `Class`, `ClassGuid`, `ExtensionId`, `Provider`, `DriverVer`, `Include=`, `Needs=`, `AddComponent`/`ComponentIds`, `SWC\` IDs, `CopyINF=` | `Include=` must name an `.inf` in `%SystemRoot%\INF`, in the driver store, or in a package installed earlier in the run; order: providers, system/bus/storage, device, Extension (after the base driver for the same hardware ID), SoftwareComponent (after the base that creates its component) |
+
+`Needs=` sections live in the included `.inf`, so they are covered by the `Include=` check, not
+checked one by one. Dependencies on drivers outside the batch that are installed but not yet
+active, and run-time dependencies a driver only discovers when it loads, cannot be seen from
+the files.
 
 ## 6. Audit log
 
@@ -134,6 +166,12 @@ elevate / helper flow with a fake command runner, and the helper as a real `pyth
 subprocess; the window. The release workflow also installs `DriverInstaller-Setup.exe` on a
 Windows runner as a standard user, upgrades it while running, and uninstalls it; it unpacks a
 real makecab `.cab` and checks the elevated helper's refusals.
+
+Firmware blocking and the dependency checks are tested against realistic `.inf` files
+(including an HP-style `CAPSULE.inf`, in UTF-16 and UTF-8), WUA results and catalog pages, and
+through full elevated-helper runs with stand-ins for pnputil and the agent. The catalog's
+"replaced by" markup is parsed from fixtures written to its known labels; it could not be
+checked against the live site from the development environment.
 
 Not exercised automatically: a real driver install from Windows Update on physical hardware,
 System Restore, real `pkexec`, `fwupdmgr`, Timeshift, snapper or package-manager runs. Treat the

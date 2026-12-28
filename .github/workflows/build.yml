@@ -48,6 +48,47 @@ jobs:
             [System.Management.Automation.Language.Parser]::ParseFile("$PWD\tools\$script", [ref]$null, [ref]$errors) | Out-Null
             if ($errors) { $errors | Format-List; exit 1 }
           }
+      - name: The embedded PowerShell scripts parse, and the real Windows Update search runs
+        shell: pwsh
+        run: |
+          # Every script the program hands to PowerShell (Windows Update search / fetch / install,
+          # Authenticode, restore point, WMI), parsed by PowerShell itself: a syntax error must
+          # fail here, not on a user's PC.
+          $dir = Join-Path $env:RUNNER_TEMP 'embedded-ps'
+          python -c @"
+          import importlib, pathlib, sys
+          sys.path.insert(0, 'src')
+          out = pathlib.Path(sys.argv[1]); out.mkdir(exist_ok=True)
+          n = 0
+          for mod in ('core.discovery.windows_update', 'core.verifier', 'core.restore', 'core.scanner_win', 'core.common'):
+              m = importlib.import_module(mod)
+              for name, value in vars(m).items():
+                  if isinstance(value, str) and 'ConvertTo-Json' in value:
+                      (out / f'{mod}.{name}.ps1').write_text(value, encoding='utf-8'); n += 1
+          print(n, 'scripts'); assert n >= 5
+          "@ $dir
+          foreach ($f in Get-ChildItem $dir -Filter *.ps1) {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errors) | Out-Null
+            if ($errors) { "$($f.Name):"; $errors | Format-List; exit 1 }
+            "parsed $($f.Name)"
+          }
+          # The search itself, in Windows PowerShell 5.1 as the program runs it, as this user.
+          python -c @"
+          import sys; sys.path.insert(0, 'src')
+          from core.discovery import windows_update as wu
+          try:
+              data = wu.search()
+          except wu.WindowsUpdateError as exc:
+              # a runner may have Windows Update blocked; the script must still have run and answered
+              assert 'unexpected' not in str(exc) and 'not available' not in str(exc), exc
+              print('Windows Update search answered with an error (allowed on a runner):', exc)
+          else:
+              print('Windows Update search ok:', len(data['updates']), 'driver update(s) offered; result', data.get('resultCode'))
+              for u in data['updates']:
+                  assert 'SupersededUpdateIDs' in u and 'BundledUpdates' in u and 'RebootBehavior' in u, u
+          "@
+
       - name: Make sure Inno Setup 6 is available
         shell: pwsh
         run: |

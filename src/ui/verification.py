@@ -22,8 +22,8 @@ RANK = {FULL: 0, PARTIAL: 1, PENDING: 2, NONE: 3}
 
 def level(update) -> str:
     """Full / Partial / None / Pending for an update; "" for a device without an update."""
-    if update is None:
-        return ""
+    if update is None or update.status == "blocked":
+        return ""                       # firmware is never downloaded, so never verified
     states = [c.state for c in update.checks]
     if update.status == "failed" or FAILED in states:
         return NONE
@@ -61,7 +61,9 @@ OUTCOMES = {
     "no-op": ("Installed", "ok"),        # pnputil 259: added to the driver store (detail in the tooltip)
     "failed": ("Failed", "alert"),
     "refused": ("Blocked", "alert"),
+    "deferred": ("After restart", "warn"),   # waits for a prerequisite that needs a restart first
 }
+PROTECTED = ("Protected", "warn")           # BIOS/UEFI firmware: shown, never installable here
 
 
 LOOKUP = {"queued": ("Queued", "busy"), "scanning": ("Scanning…", "busy"), "not-checked": ("Not checked", "warn")}
@@ -75,6 +77,8 @@ def row_status(update, outcome: dict | None = None, phase: str = "done") -> tupl
         return LOOKUP[phase]
     if update is None:
         return LOOKUP.get(phase, ("Up to date", "uptodate"))
+    if update.status == "blocked":
+        return PROTECTED
     if update.status == "pending" or (not update.checks and update.status != "failed"):
         return "Checking…", "busy"
     return "To update", "accent"

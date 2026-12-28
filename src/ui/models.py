@@ -244,7 +244,9 @@ class DriverTableModel(QAbstractTableModel):
         return True
 
     def counts(self) -> dict:
-        return {"updates": sum(r.update is not None and r.outcome is None for r in self.rows),
+        return {"updates": sum(r.update is not None and r.outcome is None and r.update.status != "blocked"
+                               for r in self.rows),
+                "protected": sum(r.update is not None and r.update.status == "blocked" for r in self.rows),
                 "selected": len(self.selected_updates()), "devices": len(self.rows),
                 "pending": sum(r.level == vf.PENDING for r in self.rows),
                 "full": len(self.full_rows()),

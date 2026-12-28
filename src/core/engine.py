@@ -29,7 +29,7 @@ import tempfile
 import threading
 from pathlib import Path
 
-from . import common, elevation, installer, manifest, restore, trust, verifier
+from . import common, dependencies, elevation, firmware, installer, manifest, restore, trust, verifier
 from .common import ElevationError, InstallError, VerificationError
 from .discovery import linux_lvfs, ms_catalog
 from .model import (AT_INSTALL, CHECK_ORDER, CHECK_SHORT, FAILED, NOT_APPLICABLE, PASSED, SKIPPED, Device, Update,
@@ -127,9 +127,24 @@ CATALOG_ORIGINS = tuple(WINDOWS_SOURCES)
 
 
 def _windows_update(dev: Device, pkg: dict) -> Update:
+    if firmware.package_reason(pkg):
+        return blocked_update(Update(dev, pkg["name"], dev.driver_version or "unknown", pkg["version"],
+                                     WINDOWS_SOURCES[pkg["origin"]], "", pkg), pkg["firmware"])
     detail = "" if pkg.get("id_confirmed") else "matched by catalog search only"
     return Update(dev, pkg["name"], dev.driver_version or "unknown", pkg["version"],
                   WINDOWS_SOURCES[pkg["origin"]], "", pkg, "pending", detail)
+
+
+def blocked_update(update: Update, reason: str) -> Update:
+    """A firmware update: shown so the user knows it exists, never downloaded, never selectable,
+    never written to a plan (and refused by the helper if it were)."""
+    update.status = "blocked"
+    update.detail = f"{firmware.MESSAGE} ({reason})"
+    update.checks = []
+    update.path = ""
+    if update.package is not None:
+        update.package["firmware"] = reason
+    return update
 
 
 def _discover_windows(devices: list[Device], ctx: Context, phase, on_start, on_device) -> list[Update]:
@@ -317,7 +332,11 @@ def _inspect_driver_package(update: Update, ctx: Context, path: Path) -> None:
         return
     tmp = Path(tempfile.mkdtemp(prefix="sd-inspect-"))
     try:
-        if not _unpack_for_inspection(path, art["format"], tmp):
+        unpacked = _unpack_for_inspection(path, art["format"], tmp)
+        why = firmware.folder_reason(tmp) if unpacked else ""
+        if why:
+            raise firmware.FirmwareBlocked(why)
+        if not unpacked:
             why = "a .cab can only be unpacked on Windows; the installer checks it again before installing"
             update.set_check("blocklist", SKIPPED, why)
             if catalog_signed:
@@ -512,6 +531,9 @@ def verify_update(update: Update, ctx: Context, progress=None) -> None:
     """Download and verify one update as the ordinary user, recording every check on
     update.checks. Sets update.status ("verified" / "failed"; "delegated" is left alone)."""
     pkg = update.package
+    if update.status == "blocked" or firmware.package_reason(pkg):
+        blocked_update(update, firmware.package_reason(pkg) or "firmware")
+        return                                     # firmware is never downloaded
     art = (pkg or {}).get("artifact")
     if not art:
         _record_delegated(update)
@@ -530,6 +552,10 @@ def verify_update(update: Update, ctx: Context, progress=None) -> None:
         update.status, update.detail = "verified", _summary(update)
     except ChannelTrust as why:
         _trust_windows_update_channel(update, why)
+    except firmware.FirmwareBlocked as fw:
+        _purge(ctx, update.sha256 or art.get("sha256", ""))
+        blocked_update(update, fw.reason)
+        common.audit("firmware.blocked", layer="verification", update=update.name, reason=fw.reason)
     except (VerificationError, ms_catalog.CatalogError) as exc:
         _purge(ctx, update.sha256 or art.get("sha256", ""))   # also when a later check fails after the hash passed
         _record_failure(update, exc)
@@ -562,7 +588,8 @@ def _record_failure(update: Update, exc: Exception) -> None:
 
 
 def ready(updates: list[Update]) -> list[Update]:
-    return [u for u in updates if u.status in ("verified", "delegated")]
+    """Updates that may be installed. Never firmware."""
+    return [u for u in updates if u.status in ("verified", "delegated") and not firmware.package_reason(u.package)]
 
 
 def update_key(u: Update) -> str:
@@ -573,9 +600,11 @@ def update_key(u: Update) -> str:
 def dry_run_plan(updates: list[Update]) -> list[str]:
     """What apply() would do, as text. Runs nothing and needs no privileges."""
     todo = ready(updates)
+    protected = [f"!! {u.name}: BIOS/firmware, never installed by this tool. {firmware.MESSAGE}"
+                 for u in updates if u.status == "blocked"]
     if not todo:
-        return ["Nothing verified, nothing to apply."]
-    lines = []
+        return protected + ["Nothing verified, nothing to apply."]
+    lines = list(protected)
     if any(u.package and u.package["install"]["method"] == "pnputil" for u in todo):
         lines.append("[elevated] fetch the LOLDrivers blocklist and check every .sys; any match aborts everything")
     snap = restore.create(dry_run=True)
@@ -598,6 +627,10 @@ def dry_run_plan(updates: list[Update]) -> list[str]:
 # ------------------------------------------------------------------ apply
 def write_plan(updates: list[Update], ctx: Context, allow_without_snapshot: bool = False,
                allow_without_blocklist: bool = False) -> tuple[Path, str]:
+    blocked = [u.name for u in updates if u.status == "blocked" or firmware.package_reason(u.package)]
+    if blocked:
+        raise VerificationError(f"firmware updates are never installed by this tool ({', '.join(blocked[:3])}). "
+                                + firmware.MESSAGE)
     plan_id = secrets.token_hex(16)
     plan_dir = common.state_dir() / "plans" / plan_id
     plan_dir.mkdir(parents=True)
@@ -704,6 +737,8 @@ def _policy_catalog_package(desc) -> dict:
     update_id = str(desc.get("update_id", "")) if isinstance(desc, dict) else ""
     if not _GUID.match(update_id) or not isinstance(art, dict):
         raise VerificationError("malformed discovered package")
+    if desc.get("firmware") or firmware.title_reason(str(desc.get("name") or "")):
+        raise firmware.FirmwareBlocked(str(desc.get("firmware") or firmware.title_reason(str(desc.get("name")))))
     origin = "windows-update" if desc.get("origin") == "windows-update" else "ms-catalog"
     prefix = "windowsupdate" if origin == "windows-update" else "mscatalog"
     subjects = trust.WINDOWS_UPDATE_SUBJECTS if origin == "windows-update" else trust.MS_WHQL_SUBJECT
@@ -733,9 +768,14 @@ def step(phase: str, index: int, total: int, name: str) -> None:
 
 def _install_through_wua(pkg: dict, failed) -> "installer.InstallResult":
     """pnputil could not find a file the .inf names (rc 2). Some Windows Update software
-    components and firmware only install the way Windows Update lays them out: hand the same,
-    already checked update ID to the Windows Update Agent's installer."""
+    components only install the way Windows Update lays them out: hand the same, already
+    checked update ID to the Windows Update Agent's installer. Never for firmware: such a
+    package never gets this far (installer.prepare refuses it), and this refuses it again."""
     from .discovery import windows_update
+    if firmware.package_reason(pkg):
+        return installer.InstallResult(pkg["id"], "failed", failed.rc,
+                                       f"pnputil: {failed.detail}; no Windows Update installer fallback for firmware",
+                                       failed.commands)
     common.audit("helper.wua_install_fallback", update=pkg["update_id"], name=pkg["name"], pnputil=failed.detail)
     try:
         status = windows_update.install_update(pkg["update_id"])
@@ -801,6 +841,38 @@ def _resolve(item, man) -> tuple[str, str, dict | None]:
     if not manifest.applies_to_platform(pkg):
         raise VerificationError("not for this platform")
     return "pkg", pkg["name"], pkg
+
+
+def _plan_name(item) -> str:
+    desc = item.get("discovered") if isinstance(item, dict) else None
+    return str(desc.get("name") or desc.get("id") or "")[:200] if isinstance(desc, dict) else ""
+
+
+def _order_by_dependencies(prepared: list, staging: Path, result: dict) -> tuple[list, dict]:
+    """Read every staged pnputil package's .inf files (dependencies.py), refuse the ones whose
+    Include= prerequisites are missing or that form a cycle, and return the rest in a safe
+    install order plus, per item, the items it depends on. Other kinds keep their order."""
+    drivers = [p for p in prepared if p[0] == "pkg" and p[3]["install"]["method"] == "pnputil"]
+    if not drivers:
+        return prepared, {}
+    packages = []
+    for kind, ident, name, pkg, command in drivers:
+        packages.append(dependencies.read_package(ident, name, installer.extract_dir(pkg, staging)))
+    system = dependencies.installed_infs() if common.OS_NAME == "windows" else set()
+    for package in packages:
+        common.audit("dependencies.checked", item=package.key, **package.summary(),
+                     missing=[i for i in package.external_includes if i not in system])
+    decided = dependencies.plan(packages, system)
+    by_ident = {p[1]: p for p in drivers}
+    for ident, reason in decided.refused.items():
+        _refuse(result, ident, reason, by_ident[ident][2], step="dependency check")
+    ordered = [by_ident[i] for i in decided.order]
+    common.audit("dependencies.order",
+                 order=[f"{by_ident[i][2]} ({dependencies.LAYER_NAMES[decided.layer[i]]})" for i in decided.order],
+                 refused=len(decided.refused),
+                 note="from the packages' .inf files; Windows Update and the catalog publish no driver dependencies")
+    others = [p for p in prepared if p not in drivers]
+    return ordered + others, {k: v for k, v in decided.depends_on.items() if v}
 
 
 def _ident(item) -> str:
@@ -946,6 +1018,9 @@ def _run_plan(plan: dict, result: dict, trusted_keys) -> None:
         try:
             kind, name, pkg = _resolve(item, man)
             resolved.append((kind, ident, name, pkg, item))
+        except firmware.FirmwareBlocked as fw:
+            common.audit("firmware.blocked", layer="helper", item=ident, reason=fw.reason, step="plan check")
+            _refuse(result, ident, str(fw), _plan_name(item), step="firmware check")
         except (VerificationError, InstallError, OSError, KeyError, TypeError, AttributeError) as exc:
             _refuse(result, ident, _reason(exc), step="plan check")
 
@@ -986,6 +1061,8 @@ def _run_plan(plan: dict, result: dict, trusted_keys) -> None:
                         sig_copy.write_bytes(_read_capped(str(item["signature_file"]), 1 << 16))
                     verifier.verify_publisher(pkg, staged, str(sig_copy) if sig_copy else None)
                 prepared.append((kind, ident, name, pkg, installer.prepare(pkg, staged, staging, blocklist)))
+            except firmware.FirmwareBlocked as fw:
+                _refuse(result, ident, str(fw), name, step="firmware check")
             except loldrivers.SecurityAlert as alert:
                 # A known vulnerable or malicious driver: abort the whole plan, install nothing.
                 result["items"] = [i for i in result["items"] if i["status"] == "refused"]
@@ -994,6 +1071,10 @@ def _run_plan(plan: dict, result: dict, trusted_keys) -> None:
                 return
             except (VerificationError, InstallError, OSError, KeyError, TypeError) as exc:
                 _refuse(result, ident, _reason(exc), name, step="verification before installing")
+        # 3b. What the driver packages need from each other: missing Include= prerequisites are
+        #     refused, the rest is put in a safe order (before the restore point: nothing has
+        #     changed yet).
+        prepared, depends_on = _order_by_dependencies(prepared, staging, result)
         if not prepared:
             reasons = "; ".join(f"{i['name']}: {i['detail']}" for i in result["items"][:3])
             result.update(status="refused", detail=f"no item passed verification, nothing was installed ({reasons})")
@@ -1012,14 +1093,27 @@ def _run_plan(plan: dict, result: dict, trusted_keys) -> None:
                               detail=f"no restore point: {snap.detail}. Nothing was installed.")
                 return
 
-        # 5. Install.
+        # 5. Install, in dependency order. A package whose prerequisite needs a restart first
+        #    waits for that restart.
+        restart_pending: dict[str, str] = {}
         for n, (kind, ident, name, pkg, command) in enumerate(prepared, 1):
+            waiting = [restart_pending[d] for d in sorted(depends_on.get(ident, ())) if d in restart_pending]
+            if waiting:
+                detail = (f"Deferred until after reboot because prerequisite driver {', '.join(waiting)} requires a "
+                          "restart. Install it again after restarting.")
+                common.audit("dependencies.deferred", item=ident, name=name, waiting_for=waiting)
+                result["items"].append({"id": ident, "name": name, "status": "deferred", "rc": 0, "detail": detail,
+                                        "commands": []})
+                restart_pending.setdefault(ident, name)     # its own dependents wait as well
+                continue
             step("install", n, len(prepared), name)
             res = (installer.install_fwupd_device(ident, dry_run=False) if kind == "fwupd"
                    else installer.execute(pkg, command))
             if kind != "fwupd" and not res.ok and res.rc == PNPUTIL_FILE_NOT_FOUND and pkg.get("origin") == "windows-update":
                 res = _install_through_wua(pkg, res)
             result["items"].append(_item_record(f"fwupd:{ident}" if kind == "fwupd" else ident, name, res))
+            if res.status == "reboot-required":
+                restart_pending[ident] = name
         good = [i for i in result["items"] if i["status"] in ("installed", "reboot-required", "no-op")]
         result["status"] = "ok" if len(good) == len(result["items"]) else "partial" if good else "failed"
         result["reboot_required"] = any(i["status"] == "reboot-required" for i in result["items"])

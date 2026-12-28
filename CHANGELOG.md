@@ -6,6 +6,40 @@ each tag's GitHub Release shows its section from this file above the downloads
 
 ## [Unreleased]
 
+### Security
+- **BIOS / UEFI / firmware updates are hard-blocked on Windows.** A v1.2.1 install of "HP Inc.
+  Firmware Driver Update" (`CAPSULE.inf`, pnputil exit 3010) was followed by BIOS recovery:
+  `pnputil` stages a firmware capsule without the power, battery, BitLocker and sequencing
+  checks Windows Update applies. Three independent layers now prevent this:
+  - discovery flags devices and offers that are firmware (WMI `PNPClass`/ClassGuid Firmware,
+    `UEFI\RES_` hardware IDs, Windows Update `DriverClass` Firmware or a `UEFI\RES_` target,
+    catalog firmware classification or driver class, titles naming system/device/EC firmware,
+    BIOS, UEFI or a "Firmware Driver Update") and never downloads them;
+  - the window shows them as **PROTECTED**, not selectable and excluded from "Select all", with
+    the reason in the tooltip and LOG; the CLI shows `PROTECTED (BIOS/firmware)`;
+  - the elevated helper inspects every staged `.inf` before `pnputil` (Class or ClassGuid
+    Firmware, `UEFI\RES_` IDs, `FirmwareId`/`FirmwareFilename`/`Esrt` settings, `.cap`/`.fw`
+    payloads, `CAPSULE.inf`), asks the Windows Update Agent itself what the update is, refuses
+    a plan item that admits firmware, and never uses the Windows Update installer fallback for
+    firmware (whose script now refuses firmware by itself as well).
+  fwupd on Linux, the firmware updater there, is unchanged.
+
+### Added
+- **Dependency and supersedence checks.** Windows Update's `SupersededUpdateIDs`,
+  `BundledUpdates`, `RebootRequired` and `InstallationBehavior` are read: an update superseded
+  by another offered one is skipped, the rest is logged (`RebootBehavior` 1 marks the package
+  as needing a restart). The catalog details page's "replaced by" list is parsed: a candidate
+  replaced by an update listed for the same hardware is skipped; when the page shows no
+  supersedence that is logged as unknown. Neither source publishes driver-to-driver
+  dependencies, so the elevated helper reads every package's `.inf` files (UTF-16 with or
+  without BOM, UTF-8, ANSI): a missing `Include=` prerequisite (not in `%SystemRoot%\INF`, not
+  in the driver store, not provided earlier in the run) is refused by name before anything
+  changes; packages are ordered providers first, then system/bus/storage, device, Extension
+  and SoftwareComponent drivers (`AddComponent`/`ComponentIds` -> `SWC\`); a cycle is refused;
+  a package whose prerequisite ends with pnputil 3010 is **deferred until after the restart**
+  ("After restart" in the window). `dependencies.checked` / `dependencies.order` and every skip
+  are in the live `[admin]` LOG.
+
 ### Documented
 - **"Unable to execute file in the temporary directory. Setup aborted. Error 4551"** on
   Windows 11 is Smart App Control refusing an unsigned release (v1.2.1 and earlier were built
